@@ -1,0 +1,65 @@
+# Turns an upload into a GitHub release, like AniBox-release.
+#
+# A new version arrives on a branch  upload/<tag>  (e.g. upload/simple-v1.3.0)
+# holding the folder  upload/  with the program file(s), their .sha256 and
+# notes.md. This workflow makes the release <tag> with those files and the
+# notes, then deletes the branch, so main never holds a program file.
+# The programs' update checks read the Releases list (tags simple-v…, app-v…,
+# proxerexport-v…). No secret needed: the workflow uses its own token.
+name: Release
+
+on:
+  push:
+    branches: ["upload/**"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check the upload
+        id: check
+        run: |
+          tag="${GITHUB_REF_NAME#upload/}"
+          if ! echo "$tag" | grep -Eq '^(simple|app|proxerexport)-v[0-9]+(\.[0-9]+){1,3}$'; then
+            echo "::error::branch must be upload/<simple|app|proxerexport>-v<version>, not $GITHUB_REF_NAME"; exit 1
+          fi
+          test -f upload/notes.md || { echo "::error::upload/notes.md is missing"; exit 1; }
+          cd upload
+          ls -l
+          files=$(ls | grep -v '^notes.md$' | grep -v '\.sha256$')
+          test -n "$files" || { echo "::error::no program file in upload/"; exit 1; }
+          for f in $files; do
+            test -f "$f.sha256" || { echo "::error::$f.sha256 is missing"; exit 1; }
+            sha256sum -c "$f.sha256"
+          done
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.check.outputs.tag }}
+        run: |
+          case "$TAG" in
+            simple-*) title="ProxerExportSimple ${TAG#simple-v}";;
+            app-*) title="ProxerExport App ${TAG#app-v}";;
+            *) title="ProxerExport ${TAG#proxerexport-v}";;
+          esac
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "$TAG exists already: files replaced"
+            gh release upload "$TAG" $(ls upload/* | grep -v notes.md) --clobber
+          else
+            gh release create "$TAG" $(ls upload/* | grep -v notes.md) --target main \
+              --title "$title" --notes-file upload/notes.md --latest=false
+          fi
+      - name: Delete the upload branch
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X DELETE "repos/${{ github.repository }}/git/refs/heads/${GITHUB_REF_NAME}"
